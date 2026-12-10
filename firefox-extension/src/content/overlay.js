@@ -1074,6 +1074,11 @@ function applyKeyPointSpeaker(card, kp, name) {
       oldSpeaker: previousSpeaker || '', newSpeaker: name,
     });
   }
+  // Correcting the NEWEST card says who holds the floor now: the next cards follow it.
+  // An older card is history and says nothing about who is speaking at the moment.
+  if (name !== previousSpeaker && kp._id === kpCounter) {
+    browser.runtime.sendMessage({ type: 'FLOOR_SPEAKER', name });
+  }
   const tag = card.querySelector('.rtfc-speaker-tag');
   if (tag) {
     tag.textContent = name;

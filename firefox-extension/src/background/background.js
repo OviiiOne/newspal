@@ -853,7 +853,7 @@ function buildParticipantContext(title) {
     : parseSpeakersFromTitle(title || '');
   const otherSpk = promptLang().otherSpeaker;
   const speakerLegend = participantList.length
-    ? `\nParticipants: ${participantList.join(', ')}. For "speaker": if it is clearly one of these participants, use that EXACT name; if it is someone else (a journalist or moderator asking a question, or anyone not listed), use "${otherSpk}"; use null only if truly impossible to tell. Do NOT force a non-participant onto a participant's name.`
+    ? `\nParticipants: ${participantList.join(', ')}. For "speaker": if it is clearly one of these participants, use that EXACT name; if it is someone else (a journalist or moderator asking a question, or anyone not listed), use "${otherSpk}"; use null only if truly impossible to tell. Do NOT force a non-participant onto a participant's name. The order of this list says nothing about who is speaking, and a participant NAMED in the third person ("Eisenkot's government") is usually being talked about by someone else.`
     : `\nIdentify the speaker from context; use "${otherSpk}" for journalists/moderators; use null if unclear; never output "Speaker N".`;
   const titleContext = (title || participantList.length)
     ? `Event: "${title || ''}"${dateContext}${speakerLegend}\n\n`
@@ -931,7 +931,7 @@ async function extractKeyPoints(contextText, title, lexicalSummary, lexicalSnaps
 
     const background = dossierBlock();
     const answer = await callClaude(
-      `${titleContext}Transcript: "${contextText}"${alreadyNoted}${feedbackCtx}${background}`,
+      `${titleContext}${floorHint()}Transcript: "${contextText}"${alreadyNoted}${feedbackCtx}${background}`,
       keypointsPrompt(!!background),
       false, 2048, true, true
     );
@@ -968,8 +968,7 @@ async function extractKeyPoints(contextText, title, lexicalSummary, lexicalSnaps
           quote: r.quote || '',
           context: context || '',
           contextSource: contextSource || '',
-          speaker: canonicalSpeaker(dominantSpeaker
-            || (r.speaker && !String(r.speaker).match(/^Speaker\s*\d+$/i) ? r.speaker : null)),
+          speaker: canonicalSpeaker(dominantSpeaker || speakerForPoint(r)),
           dominantSpeakerId,
           model: activeProvider,
           modelId: answer.model,
@@ -1199,13 +1198,19 @@ function looseEndsBlock(items) {
 
 function looseEndsRule() {
   const L = promptLang();
-  return `"terms": one entry per doubtful name listed in the request, [] if none is listed: {"heard": "<the name as listed>", "likely": "<what the speaker most likely said, as reliable sources write it — the same name if the results show it is right — or "" if the results do not show it>", "note": "<a few words in ${L.name.toUpperCase()} on what it is, from the results; "" if not found>"}. Only what the search results support: never guess.`;
+  return `"terms": one entry per doubtful name listed in the request, [] if none is listed: {"heard": "<the name as listed>", "likely": "<what the speaker most likely said, as reliable sources write it — the same name if the results show it is right — or "" if the results do not show it>", "latin": "<that same likely name in the LATIN alphabet, as ${L.name} press writes it (e.g. Nasrallah, Jerusalén); "" if "likely" is "">", "note": "<a few words in ${L.name.toUpperCase()}, in the Latin alphabet, on what it is, from the results; "" if not found>"}. Only what the search results support: never guess.`;
 }
 
 function looseEndsPrompt() {
   return `You help a journalist following a live event. The request lists names from its automatic transcript that may be misheard, each with the sentence it was said in. Search the web — ONE search, two at most — to find what the speaker most likely meant, using ONLY what the results say.
 
 Return ONLY a JSON object (no markdown, no text outside it): {"terms": [...]}, where ${looseEndsRule()}`;
+}
+
+// Every letter is Latin (accents allowed); digits and punctuation don't count.
+function isLatinText(s) {
+  const letters = String(s || '').match(/\p{L}/gu) || [];
+  return letters.length > 0 && letters.every(ch => /\p{Script=Latin}/u.test(ch));
 }
 
 // The search's answer for the names it was sent; whatever it does not answer is not found.
@@ -1215,7 +1220,12 @@ function resolveLooseEnds(sent, terms) {
   for (const item of sent) {
     const a = answers.find(x => x && typeof x.heard === 'string' && sameName(x.heard, item.term));
     const likely = a && typeof a.likely === 'string' ? a.likely.trim() : '';
-    item.note = a && typeof a.note === 'string' ? stripMarkdown(a.note.trim()).slice(0, 160) : '';
+    // He reads Spanish only: a Hebrew note or suggestion tells him nothing (Knesset,
+    // 2026-12-10), so whatever is not in the Latin alphabet is left out of the warning.
+    const note = a && typeof a.note === 'string' ? stripMarkdown(a.note.trim()).slice(0, 160) : '';
+    const latin = a && typeof a.latin === 'string' ? stripMarkdown(a.latin.trim()).slice(0, 80) : '';
+    item.note = isLatinText(note) ? note : '';
+    item.latin = isLatinText(latin) ? latin : '';
     item.likely = likely;
     item.status = !likely ? 'notfound' : sameName(likely, item.term) ? 'confirmed' : 'found';
   }
@@ -1251,6 +1261,7 @@ function resetDossier() {
   contextCardsSeen = 0;
   aiContextLines = 0;
   speakersSeen = [];
+  floorSpeaker = null;
   searchLimitNoticed = false;
   lastSearchAt = 0;
   looseEnds = [];
@@ -1463,6 +1474,43 @@ function canonicalSpeaker(name) {
   return name;
 }
 
+// Who holds the floor, as HE set it by correcting the newest card. Gladia's live stream
+// has no diarization, so the model guesses from bare text and, with two participants, it
+// kept answering the first one listed — through a whole 33-card speech by the second.
+// Once he has named the speaker, the next cards keep that name until the model reports
+// that the floor has clearly passed to someone else.
+let floorSpeaker = null;
+
+function isOtherSpeaker(name) {
+  return !!name && (sameName(name, promptLang().otherSpeaker)
+    || /^(otro|other|periodista|reporter[oa]?|journalist|moderador[a]?|moderator|presentador[a]?|press|prensa)$/i.test(String(name).trim()));
+}
+
+function setFloorSpeaker(name) {
+  const n = String(name || '').trim();
+  // "Periodista"/"Otro" is one question, not a turn: it says nothing about who answers.
+  if (!n || isOtherSpeaker(n)) return;
+  floorSpeaker = canonicalSpeaker(n);
+  console.log('[keypoints] speaking now:', floorSpeaker);
+}
+
+function floorHint() {
+  if (!floorSpeaker) return '';
+  return `\nSpeaking now (the user confirmed it): ${floorSpeaker}. For "speaker", keep "${floorSpeaker}" unless THIS excerpt clearly shows another person has taken the floor (the chair gives the floor to someone else, a new speech starts, someone else answers a question). Only then name the new speaker and add "floor_changed": true to that point. A reporter's question does not change who has the floor.\n\n`;
+}
+
+// The model's speaker, held to the confirmed one unless it reports a change of floor.
+function speakerForPoint(r) {
+  const said = r.speaker && !String(r.speaker).match(/^Speaker\s*\d+$/i) ? String(r.speaker) : null;
+  if (!floorSpeaker) return said;
+  if (isOtherSpeaker(said)) return said;
+  if (said && r.floor_changed === true && !sameName(said, floorSpeaker)) {
+    setFloorSpeaker(said);
+    return said;
+  }
+  return floorSpeaker;
+}
+
 function backgroundWords(s) {
   return new Set(s.toLowerCase().normalize('NFD').replace(/\p{M}/gu, '')
     .split(/[^\p{L}\p{N}]+/u).filter(w => w.length >= 4));
@@ -1520,6 +1568,11 @@ function keyPointContext(raw, point, quote, said) {
   const text = stripMarkdown(typeof raw === 'string' ? raw : '').replace(/\s+/g, ' ').trim();
   if (!text) return { context: '', contextSource: '' };
   const origin = contextOrigin(text, point, quote);
+  // "This refers to…" is the model reading the speaker's mind, even with search words in it.
+  if (origin !== 'ai' && AI_CONTEXT_FILLER.test(text)) {
+    console.log('[keypoints] search line dropped (filler):', text);
+    return { context: '', contextSource: '' };
+  }
   if (origin === 'ai') {
     const saidNumbers = new Set(String(said || '').match(/\d{2,}/g) || []);
     const why = AI_CONTEXT_FILLER.test(text) ? 'filler'
@@ -2245,6 +2298,10 @@ browser.runtime.onMessage.addListener((msg, sender) => {
         return Promise.resolve();
       }
       relayTranscript(msg);
+      return Promise.resolve();
+
+    case 'FLOOR_SPEAKER':
+      setFloorSpeaker(msg.name);
       return Promise.resolve();
 
     case 'SPEAKER_NAMES':

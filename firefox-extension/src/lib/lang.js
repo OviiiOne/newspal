@@ -622,7 +622,10 @@ function looseEndsFor(text, items) {
 
 function looseEndText(item) {
   const icon = item.status === 'confirmed' ? 'ℹ ' : '⚠ ';
-  const line = t('ov_le_' + (item.status || 'pending')).replace('{term}', item.term).replace('{likely}', item.likely || '');
+  // `latin`: the suggestion as Spanish press writes it, for a name heard in another script.
+  const likely = item.latin || item.likely || '';
+  let line = t('ov_le_' + (item.status || 'pending')).replace('{term}', item.term).replace('{likely}', likely);
+  if (item.status === 'confirmed' && item.latin && item.latin !== item.term) line += ' (' + item.latin + ')';
   return icon + line + (item.note ? ' — ' + item.note : '');
 }
 
